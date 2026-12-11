@@ -1,0 +1,164 @@
+name: Keep Supabase awake
+
+# Supabase free-tier projects are paused after ~7 days of low database
+# activity. This workflow runs daily and executes a real (tiny) database
+# query through the REST API, which counts as database activity and keeps
+# the project awake. It uses only curl — no checkout, no third-party actions.
+#
+# Configuration — repository secrets only (Settings → Secrets and
+# variables → Actions → Secrets). Nothing sensitive is written in this
+# repo, and secret values are masked by the runner in all logs:
+#   SUPABASE_URL         required
+#   SUPABASE_ANON_KEY    required
+#   SITE_URL             optional (site ping is skipped if unset)
+#   KEEPALIVE_TOKEN      optional; must match the deployed site if set there
+#
+# Notes:
+# - Scheduled workflows only run from the default branch (main).
+# - GitHub auto-disables scheduled workflows in public repos after 60 days
+#   without any repository activity. Any push/commit resets that clock;
+#   otherwise re-enable this workflow under the Actions tab.
+# - Schedules can be delayed under load, hence daily runs (7 chances for
+#   every 1 needed) instead of a weekly one.
+
+on:
+  schedule:
+    - cron: '23 6 * * *' # daily at 06:23 UTC
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/keep-supabase-awake.yml'
+      - 'app/api/keepalive/route.ts'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keep-supabase-awake
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    name: Ping Supabase database
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+      SITE_URL: ${{ secrets.SITE_URL }}
+      KEEPALIVE_TOKEN: ${{ secrets.KEEPALIVE_TOKEN }}
+    steps:
+      - name: Ping Supabase database via REST query
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          for value in "${SUPABASE_URL:-}" "${SUPABASE_ANON_KEY:-}" "${KEEPALIVE_TOKEN:-}"; do
+            if [ -n "${value}" ]; then
+              echo "::add-mask::${value}"
+            fi
+          done
+
+          if [ -z "${SUPABASE_URL:-}" ] || [ -z "${SUPABASE_ANON_KEY:-}" ]; then
+            echo "::error::Required repository secrets are not configured (SUPABASE_URL, SUPABASE_ANON_KEY)."
+            exit 1
+          fi
+
+          # A real table query (RLS returns [] for anon) — this actually hits
+          # Postgres, unlike GET /rest/v1/ which the anon key cannot even read.
+          endpoint="${SUPABASE_URL%/}/rest/v1/notes?select=id&limit=1"
+          body_file="$(mktemp)"
+          trap 'rm -f "${body_file}"' EXIT
+
+          attempt=1
+          max_attempts=5
+          while [ "${attempt}" -le "${max_attempts}" ]; do
+            curl_exit=0
+            http_code=$(curl -sS --max-time 30 --connect-timeout 10 \
+              -o "${body_file}" -w '%{http_code}' \
+              -H "apikey: ${SUPABASE_ANON_KEY}" \
+              -H "Authorization: Bearer ${SUPABASE_ANON_KEY}" \
+              -H 'Accept: application/json' \
+              "${endpoint}") || curl_exit=$?
+            http_code="${http_code:-000}"
+
+            echo "Attempt ${attempt}/${max_attempts}: HTTP ${http_code} (curl exit ${curl_exit})"
+
+            if [ "${curl_exit}" -eq 0 ] && [ "${http_code}" -ge 200 ] && [ "${http_code}" -lt 300 ]; then
+              echo "Supabase database reachable (HTTP ${http_code})."
+              {
+                echo "### Keep Supabase awake"
+                echo "- **When:** $(date -u '+%Y-%m-%d %H:%M UTC')"
+                echo "- **Supabase database:** HTTP ${http_code} ✅"
+                echo "- **Attempt:** ${attempt}/${max_attempts}"
+              } >> "${GITHUB_STEP_SUMMARY}"
+              exit 0
+            fi
+
+            head -c 300 "${body_file}" 2>/dev/null; echo
+            if [ "${attempt}" -lt "${max_attempts}" ]; then
+              sleep $((attempt * 10))
+            fi
+            attempt=$((attempt + 1))
+          done
+
+          echo "::error::Supabase ping failed after ${max_attempts} attempts (last HTTP ${http_code:-000})."
+          exit 1
+
+      # Exercises the deployed /api/keepalive endpoint (which itself queries
+      # Supabase). This step is best-effort: the direct database ping above
+      # is the one that keeps the project awake, so a site/token problem
+      # warns here without failing the whole run.
+      - name: Ping deployed site /api/keepalive
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          if [ -n "${KEEPALIVE_TOKEN:-}" ]; then
+            echo "::add-mask::${KEEPALIVE_TOKEN}"
+          fi
+
+          if [ -z "${SITE_URL:-}" ]; then
+            echo "SITE_URL not set — skipping site ping."
+            exit 0
+          fi
+
+          endpoint="${SITE_URL%/}/api/keepalive"
+          body_file="$(mktemp)"
+          trap 'rm -f "${body_file}"' EXIT
+
+          auth_args=()
+          if [ -n "${KEEPALIVE_TOKEN:-}" ]; then
+            auth_args=(-H "Authorization: Bearer ${KEEPALIVE_TOKEN}")
+          fi
+
+          attempt=1
+          max_attempts=3
+          while [ "${attempt}" -le "${max_attempts}" ]; do
+            curl_exit=0
+            http_code=$(curl -sS --max-time 30 --connect-timeout 10 \
+              -o "${body_file}" -w '%{http_code}' \
+              "${auth_args[@]}" \
+              "${endpoint}") || curl_exit=$?
+            http_code="${http_code:-000}"
+
+            echo "Attempt ${attempt}/${max_attempts}: HTTP ${http_code} (curl exit ${curl_exit})"
+
+            if [ "${curl_exit}" -eq 0 ] && [ "${http_code}" -ge 200 ] && [ "${http_code}" -lt 300 ]; then
+              echo "Site keepalive reachable (HTTP ${http_code})."
+              head -c 300 "${body_file}"; echo
+              echo "- **Site /api/keepalive:** HTTP ${http_code} ✅" >> "${GITHUB_STEP_SUMMARY}"
+              exit 0
+            fi
+
+            head -c 300 "${body_file}" 2>/dev/null; echo
+            if [ "${attempt}" -lt "${max_attempts}" ]; then
+              sleep $((attempt * 10))
+            fi
+            attempt=$((attempt + 1))
+          done
+
+          echo "::warning::Site keepalive ping failed. The direct Supabase ping above already succeeded, so the project stays awake — check the deployment, or set the KEEPALIVE_TOKEN secret to match the site if you enabled token auth there."
+          exit 1
